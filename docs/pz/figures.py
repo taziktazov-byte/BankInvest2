@@ -137,7 +137,7 @@ def _db_schema(path, title, left_title, right_title, logical):
                     пометками PK/FK (типы данных не показываются);
     logical=False — физическая схема: те же реквизиты с типами данных SQL Server.
     """
-    s = Svg(880, 1100)
+    s = Svg(880, 1210)
     s.text(440, 40, title, size=16, bold=True)
     s.text(24, 74, left_title, size=14, bold=True, anchor="start")
     s.text(430, 74, right_title, size=14, bold=True, anchor="start")
@@ -150,8 +150,8 @@ def _db_schema(path, title, left_title, right_title, logical):
     clients = tbl(24, 88, "Clients", [
         ("Id", "INT IDENTITY", "PK"), ("Name", "NVARCHAR(200)", ""),
         ("UNP", "CHAR(9)", ""), ("Address", "NVARCHAR(300)", ""),
-        ("Contacts", "NVARCHAR(200)", ""), ("Status", "NVARCHAR(30)", ""),
-        ("Kind", "NVARCHAR(10)", "")])
+        ("Contacts", "NVARCHAR(200)", ""), ("Kind", "NVARCHAR(10)", ""),
+        ("Status", "NVARCHAR(30)", "")])
     depo = tbl(24, 320, "DepoAccounts", [
         ("Id", "INT IDENTITY", "PK"), ("ClientId", "INT", "FK"),
         ("Number", "NVARCHAR(30)", ""), ("Opened", "DATE", "")])
@@ -163,8 +163,10 @@ def _db_schema(path, title, left_title, right_title, logical):
     sess = tbl(24, 730, "Sessions", [
         ("Token", "NVARCHAR(64)", "PK"), ("UserId", "INT", "FK"),
         ("Login", "NVARCHAR(50)", ""), ("Role", "NVARCHAR(20)", ""),
-        ("ClientId", "INT", ""), ("SeenAt", "DATETIME", "")])
-    audit = tbl(24, 940, "AuditLog", [
+        ("ClientId", "INT", ""), ("Client", "NVARCHAR(200)", ""),
+        ("Lang", "NVARCHAR(5)", ""), ("CreatedAt", "DATETIME", ""),
+        ("SeenAt", "DATETIME", "")])
+    audit = tbl(24, 1000, "AuditLog", [
         ("Id", "INT IDENTITY", "PK"), ("At", "DATETIME", ""),
         ("UserLogin", "NVARCHAR(50)", ""), ("Action", "NVARCHAR(100)", ""),
         ("Details", "NVARCHAR(500)", "")])
@@ -192,6 +194,192 @@ def _db_schema(path, title, left_title, right_title, logical):
                (410, cert["mid"]), (430, cert["mid"])])
     # учётная запись → сеанс
     _elbow(s, [(120, users["y"] + users["h"]), (120, sess["y"])])
+    open(path, "w", encoding="utf-8").write(s.svg())
+
+
+def class_model(path):
+    """Диаграмма классов объектной модели (UML): сущности базы, сервисы, клиенты."""
+    s = Svg(1580, 1200)
+    s.text(790, 40, "Диаграмма классов объектной модели системы", size=17, bold=True)
+
+    CW = 344
+    COLS = [26, 424, 822, 1220]
+    GAP = 54
+    TOP = 64
+    VGAP = 34
+
+    def cls(col, name, attrs, ops, stereo=None):
+        return {"col": col, "name": name, "attrs": attrs, "ops": ops,
+                "stereo": stereo}
+
+    def height(c):
+        head = 44 if c["stereo"] else 34
+        return head + 26 + 18 * len(c["attrs"]) + 14 + 18 * len(c["ops"]) + 12
+
+    def draw(c, y):
+        x = COLS[c["col"]]
+        head = 44 if c["stereo"] else 34
+        h = height(c)
+        s.rect(x, y, CW, h, fill=WHITE, sw=1.3)
+        s.rect(x, y, CW, head, fill=BLUE_L if c["stereo"] else GREY2, sw=1.3)
+        if c["stereo"]:
+            s.text(x + CW / 2, y + 16, c["stereo"], size=12, italic=True)
+            s.text(x + CW / 2, y + 35, c["name"], size=15, bold=True)
+        else:
+            s.text(x + CW / 2, y + 23, c["name"], size=15, bold=True)
+        div2 = y + head + 26 + 18 * len(c["attrs"]) + 10
+        s.line(x, div2, x + CW, div2)
+        yy = y + head + 22
+        for a in c["attrs"]:
+            s.text(x + 10, yy, a, size=12, anchor="start")
+            yy += 18
+        yy = div2 + 20
+        for o in c["ops"]:
+            s.text(x + 10, yy, o, size=12, anchor="start")
+            yy += 18
+        return {"x": x, "y": y, "w": CW, "h": h, "name": c["name"],
+                "col": c["col"]}
+
+    # ---------------- состав классов по колонкам
+    clients = cls(0, "Clients", [
+        "- Id: int", "- Name: string", "- UNP: string", "- Kind: string",
+        "- Address: string", "- Contacts: string", "- Status: string",
+        "- accounts: DepoAccounts[*]"], [
+        "+ Add(dto): Clients", "+ Update(dto): void",
+        "+ Accounts(): DepoAccounts[*]"])
+    depo = cls(0, "DepoAccounts", [
+        "- Id: int", "- ClientId: int", "- Number: string", "- Opened: date",
+        "- holdings: Holdings[*]"], [
+        "+ OfClient(id): DepoAccounts[*]", "+ Open(): DepoAccounts"])
+    hold = cls(0, "Holdings", [
+        "- Id: int", "- DepoAccountId: int", "- SecurityId: int", "- Quantity: int",
+        "- TargetPct: decimal"], [
+        "+ Reserved(): int", "+ Free(): int", "+ Recalc(price): Position"])
+    desk = cls(0, "DesktopClient", [
+        "- api: ApiClient", "- token: string"], [
+        "+ Login(login, pwd): void", "+ Refresh(): void", "+ Buy(): void"],
+        stereo="«client»")
+
+    iss = cls(1, "Issuers", [
+        "- Id: int", "- Name: string", "- securities: Securities[*]"], [
+        "+ Add(name): Issuers", "+ Securities(): Securities[*]"])
+    sec = cls(1, "Securities", [
+        "- Id: int", "- Symbol: string", "- IssuerId: int", "- Kind: string",
+        "- Segment: string", "- Nominal: money", "- Volume: int", "- Rate: decimal",
+        "- ExpenseRatio: decimal", "- Status: string", "- Price: money"], [
+        "+ Publish(): void", "+ SetPrice(p): void", "+ History(): PriceHistory[*]"])
+    ph = cls(1, "PriceHistory", [
+        "- Id: bigint", "- SecurityId: int", "- At: datetime", "- Price: money"], [
+        "+ Points(period): Point[]", "+ LastPrice(): money"])
+    svc = cls(1, "TradingService", [
+        "- db: ConnectionPool", "- rules: IRules"], [
+        "+ Buy(listingId, buyerId, qty): Deal",
+        "+ Sell(clientId, secId, qty, price): Listings",
+        "+ Portfolio(clientId): Position[]"], stereo="«service»")
+
+    lst = cls(2, "Listings", [
+        "- Id: int", "- SellerClientId: int", "- SecurityId: int", "- Quantity: int",
+        "- Price: money", "- Status: string", "- CreatedAt: datetime"], [
+        "+ Create(): Listings", "+ Withdraw(): void", "+ IsActive(): boolean"])
+    tr = cls(2, "Transactions", [
+        "- Id: int", "- DepoAccountId: int", "- SecurityId: int", "- Type: string",
+        "- Quantity: int", "- Price: money", "- Commission: money",
+        "- Date: datetime"], [
+        "+ Report(from, to): ReportRow[]", "+ TopSecurities(n): SecurityRow[]"])
+    proj = cls(2, "InvestmentProjects", [
+        "- Id: int", "- Name: string", "- Rate: decimal", "- CashFlows: string"], [
+        "+ NPV(): money", "+ IRR(): decimal", "+ PI(): decimal",
+        "+ Payback(): decimal"])
+    prt = cls(2, "ReportsService", [
+        "- logic: Logic"], [
+        "+ Period(from, to): Report", "+ Export(fmt): File"],
+        stereo="«service»")
+
+    ses = cls(3, "Sessions", [
+        "- Token: string", "- UserId: int", "- Login: string", "- Role: string",
+        "- ClientId: int", "- Client: string", "- Lang: string",
+        "- SeenAt: datetime"], [
+        "+ Create(user): Sessions", "+ Touch(): void", "+ Close(): void"])
+    usr = cls(3, "Users", [
+        "- Id: int", "- CompanyId: string", "- Login: string",
+        "- PasswordHash: string", "- Role: string", "- ClientId: int",
+        "- IsActive: bit"], [
+        "+ Authenticate(login, pwd): Users", "+ Hash(pwd): string",
+        "+ Block(): void"])
+    aud = cls(3, "AuditLog", [
+        "- Id: int", "- At: datetime", "- UserLogin: string", "- Action: string",
+        "- Details: string"], [
+        "+ Write(action, details): void", "+ Tail(n): AuditLog[]"])
+    web = cls(3, "WebClient", [
+        "- api: fetch()", "- state: ViewState"], [
+        "+ Render(route): void", "+ Buy(): void", "+ SetLang(lang): void"],
+        stereo="«client»")
+
+    cols = [[clients, depo, hold, desk], [iss, sec, ph, svc],
+            [lst, tr, proj, prt], [ses, usr, aud, web]]
+    G = {}
+    for col_list in cols:
+        y = TOP
+        for c in col_list:
+            G[c["name"]] = draw(c, y)
+            y += height(c) + VGAP
+
+    def rgt(n):  c = G[n]; return (c["x"] + c["w"], c["y"] + c["h"] / 2)
+    def lft(n):  c = G[n]; return (c["x"], c["y"] + c["h"] / 2)
+    def bot(n):  c = G[n]; return (c["x"] + c["w"] / 2, c["y"] + c["h"])
+    def top(n):  c = G[n]; return (c["x"] + c["w"] / 2, c["y"])
+
+    def vlink(a, b, label="1..*", arrow=True):
+        x1, y1 = bot(a); x2, y2 = top(b)
+        s.line(x1, y1, x2, y2 - 12)
+        if arrow:
+            s.poly([(x2, y2), (x2 - 6, y2 - 12), (x2 + 6, y2 - 12)], fill=WHITE)
+        if label:
+            s.text(x1 + 12, (y1 + y2) / 2 + 4, label, size=11, anchor="start")
+
+    def hlink(a, b, label="", kind="dep"):
+        if G[a]["col"] < G[b]["col"]:
+            x1, y1 = rgt(a); x2, y2 = lft(b)
+            mx = x1 + GAP / 2
+        else:                                   # связь справа налево
+            x1, y1 = lft(a); x2, y2 = rgt(b)
+            mx = x1 - GAP / 2
+        s.path(f"M {x1} {y1} L {mx} {y1} L {mx} {y2} L {x2} {y2}",
+               dash="5,4" if kind == "dep" else None)
+        if label:
+            s.text(mx, min(y1, y2) - 8, label, size=11)
+
+    # ассоциации внутри колонок
+    vlink("Clients", "DepoAccounts")
+    vlink("DepoAccounts", "Holdings")
+    vlink("Issuers", "Securities")
+    vlink("Securities", "PriceHistory")
+    vlink("Listings", "Transactions")
+    vlink("Users", "AuditLog")
+
+    # ассоциации между колонками
+    hlink("Clients", "Issuers", "")
+    hlink("Securities", "Listings", "1..*", "assoc")
+    hlink("Transactions", "Sessions", "", "assoc")
+    hlink("DepoAccounts", "Securities", "N:1", "assoc")
+    hlink("Holdings", "PriceHistory", "N:1", "assoc")
+    hlink("Transactions", "InvestmentProjects", "", "assoc")
+
+    # зависимости: сервисы и клиенты
+    s.path(f"M {top('TradingService')[0]} {top('TradingService')[1]} "
+           f"L {top('TradingService')[0]} {bot('PriceHistory')[1] + 14} "
+           f"L {bot('PriceHistory')[0]} {bot('PriceHistory')[1] + 14} "
+           f"L {bot('PriceHistory')[0]} {bot('PriceHistory')[1]}", dash="5,4")
+    s.path(f"M {top('ReportsService')[0]} {top('ReportsService')[1]} "
+           f"L {top('ReportsService')[0]} {bot('InvestmentProjects')[1]}", dash="5,4")
+    hlink("Holdings", "TradingService", "", "dep")
+    hlink("DesktopClient", "TradingService", "", "dep")
+    hlink("WebClient", "ReportsService", "", "dep")
+
+    s.text(760, 1160, "Сплошная линия — ассоциация «один ко многим», пунктир — "
+                      "зависимость (вызов метода); «service» — серверные "
+                      "модули, «client» — клиентские приложения", size=12,
+           italic=True)
     open(path, "w", encoding="utf-8").write(s.svg())
 
 
@@ -677,6 +865,7 @@ FIGURES = {
     "fig_logical_clients": logical_clients,
     "fig_logical_market": logical_market,
     "fig_context": context_diagram,
+    "fig_classes": class_model,
     "fig_uc_roles": use_case_roles,
     "fig_work": work_scheme,
     "fig_alg_buy": algorithm_buy,
