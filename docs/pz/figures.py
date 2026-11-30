@@ -137,7 +137,11 @@ def _db_schema(path, title, left_title, right_title, logical):
                     пометками PK/FK (типы данных не показываются);
     logical=False — физическая схема: те же реквизиты с типами данных SQL Server.
     """
+<<<<<<< HEAD
     s = Svg(880, 1210)
+=======
+    s = Svg(880, 1100)
+>>>>>>> origin/arena/2f052d73-bankinvest2
     s.text(440, 40, title, size=16, bold=True)
     s.text(24, 74, left_title, size=14, bold=True, anchor="start")
     s.text(430, 74, right_title, size=14, bold=True, anchor="start")
@@ -150,8 +154,13 @@ def _db_schema(path, title, left_title, right_title, logical):
     clients = tbl(24, 88, "Clients", [
         ("Id", "INT IDENTITY", "PK"), ("Name", "NVARCHAR(200)", ""),
         ("UNP", "CHAR(9)", ""), ("Address", "NVARCHAR(300)", ""),
+<<<<<<< HEAD
         ("Contacts", "NVARCHAR(200)", ""), ("Kind", "NVARCHAR(10)", ""),
         ("Status", "NVARCHAR(30)", "")])
+=======
+        ("Contacts", "NVARCHAR(200)", ""), ("Status", "NVARCHAR(30)", ""),
+        ("Kind", "NVARCHAR(10)", "")])
+>>>>>>> origin/arena/2f052d73-bankinvest2
     depo = tbl(24, 320, "DepoAccounts", [
         ("Id", "INT IDENTITY", "PK"), ("ClientId", "INT", "FK"),
         ("Number", "NVARCHAR(30)", ""), ("Opened", "DATE", "")])
@@ -163,10 +172,15 @@ def _db_schema(path, title, left_title, right_title, logical):
     sess = tbl(24, 730, "Sessions", [
         ("Token", "NVARCHAR(64)", "PK"), ("UserId", "INT", "FK"),
         ("Login", "NVARCHAR(50)", ""), ("Role", "NVARCHAR(20)", ""),
+<<<<<<< HEAD
         ("ClientId", "INT", ""), ("Client", "NVARCHAR(200)", ""),
         ("Lang", "NVARCHAR(5)", ""), ("CreatedAt", "DATETIME", ""),
         ("SeenAt", "DATETIME", "")])
     audit = tbl(24, 1000, "AuditLog", [
+=======
+        ("ClientId", "INT", ""), ("SeenAt", "DATETIME", "")])
+    audit = tbl(24, 940, "AuditLog", [
+>>>>>>> origin/arena/2f052d73-bankinvest2
         ("Id", "INT IDENTITY", "PK"), ("At", "DATETIME", ""),
         ("UserLogin", "NVARCHAR(50)", ""), ("Action", "NVARCHAR(100)", ""),
         ("Details", "NVARCHAR(500)", "")])
@@ -197,6 +211,7 @@ def _db_schema(path, title, left_title, right_title, logical):
     open(path, "w", encoding="utf-8").write(s.svg())
 
 
+<<<<<<< HEAD
 def class_model(path):
     """Диаграмма классов объектной модели (UML): сущности базы, сервисы, клиенты."""
     s = Svg(1580, 1200)
@@ -383,6 +398,8 @@ def class_model(path):
     open(path, "w", encoding="utf-8").write(s.svg())
 
 
+=======
+>>>>>>> origin/arena/2f052d73-bankinvest2
 def _db_market(path, logical):
     """Рыночный контур и сделки: общий код для логической и физической схем."""
     s = Svg(880, 830)
@@ -865,7 +882,10 @@ FIGURES = {
     "fig_logical_clients": logical_clients,
     "fig_logical_market": logical_market,
     "fig_context": context_diagram,
+<<<<<<< HEAD
     "fig_classes": class_model,
+=======
+>>>>>>> origin/arena/2f052d73-bankinvest2
     "fig_uc_roles": use_case_roles,
     "fig_work": work_scheme,
     "fig_alg_buy": algorithm_buy,
