@@ -4,11 +4,11 @@
 
 Запуск из каталога docs/pz:
 
-    python3 build_221.py
+    /tmp/venv2/bin/python build_221.py
 
-Файл кладётся в корень репозитория. Нумерация разделов, рисунков и таблиц
-сквозная с запиской: 2.2.1, таблицы 2.4–2.17, рисунки 2.12, 2.18–2.32,
-3.5.1–3.5.4 с рисунками 3.6–3.18.
+Файл кладётся в корень репозитория. Внутри — только 2.2.1–2.2.3 и 2.3:
+диаграммы моделей базы данных и эскизные макеты экранов, без таблиц.
+Нумерация сквозная с запиской: рисунки 2.11–2.30, таблиц в файле нет.
 """
 import os
 import sys
@@ -25,11 +25,7 @@ def build(path):
     s = doc.sections[0]
     D.enable_page_numbers(s)
 
-    part221.chapter_221(doc)
-    part221.db_logical_physical(doc)
-    part221.tech_preview(doc)
-    part221.tech_preview_tail(doc)
-    part221.guide_preview(doc)
+    part221.all_sections(doc)
 
     D.save(doc, os.path.abspath(path))
     return os.path.abspath(path)
