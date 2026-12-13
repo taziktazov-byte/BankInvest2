@@ -101,7 +101,19 @@ route('GET', '/api/ping', async (req, url, ctx) => {
 
 route('GET', '/api/i18n', () => ({ languages: ['ru', 'en', 'be'], dict: i18n }));
 
+// DEMO_ANALYTICS=1 — витрина аналитики без SQL Server: вход по тем же логинам,
+// что в README, сессии живут в памяти. Остальные разделы требуют базу.
+const DEMO_ANALYTICS = String(process.env.BANKINVEST_DEMO_ANALYTICS || '0') === '1';
+const DEMO_SESSIONS = new Map();                    // токен -> сессия (демо-режим)
+const DEMO_USERS = [
+  { login: 'employee', password: 'emp123', role: 'Employee' },
+  { login: 'admin', password: 'admin123', role: 'Admin' },
+  { login: '100200300', password: 'client123', role: 'Client' },
+  { login: 'client', password: 'client123', role: 'Client' },
+];
+
 route('POST', '/api/auth/login', async (req, url) => {
+  if (DEMO_ANALYTICS) return await demoLogin(req);
   const b = await readJson(req);
   return await L.login(b.id ?? b.login, b.password, b.mode === 'company' ? 'company' : 'user');
 });
@@ -185,6 +197,33 @@ route('POST', '/api/projects', async (req, url, ctx) => {
 }, { auth: true, staff: true });
 route('GET', '/api/report', async () => await L.report(), { auth: true, staff: true });
 
+// --- аналитика: портфельная (клиент и сотрудник) и KPI банка (сотрудник)
+// В демо-режиме показатели берутся из demoAnalytics() — набора, согласованного
+// с db/seed.sql, чтобы экран аналитики можно было показать до установки базы.
+const demoLogin = async (req) => {
+  const b = await readJson(req);
+  const id = String(b.id ?? b.login ?? '').trim();
+  const u = DEMO_USERS.find(x => x.login === id && x.password === String(b.password || ''));
+  if (!u) throw D.err('login.fail', 401);
+  const token = require('node:crypto').randomBytes(24).toString('hex');
+  const session = {
+    Token: token, Login: u.login, Role: u.role, ClientId: u.role === 'Client' ? 1 : null,
+    Client: u.role === 'Client' ? 'ООО «БелТехСервис»' : '', Lang: 0,
+  };
+  DEMO_SESSIONS.set(token, session);
+  return L.sessionPublic(session);
+};
+
+route('GET', '/api/analytics/portfolio', async (req, url, ctx) => {
+  if (DEMO_ANALYTICS) return L.demoAnalytics();
+  return await L.portfolioAnalytics(ctx.session, url.searchParams.get('clientId')
+    ? Number(url.searchParams.get('clientId')) : null);
+}, { auth: true, staff: false });
+
+route('GET', '/api/analytics/bank', async () => {
+  return DEMO_ANALYTICS ? L.demoAnalytics() : await L.bankAnalytics();
+}, { auth: true, staff: true });
+
 // --- admin
 route('POST', '/api/audit', async (req, url, ctx) => {
   const b = await readJson(req);
@@ -264,7 +303,10 @@ const server = http.createServer(async (req, res) => {
     try {
       const ctx = {};
       if (r.auth) {
-        ctx.session = await requireSession(req, url);
+        ctx.session = DEMO_ANALYTICS
+          ? DEMO_SESSIONS.get(token(req, url)) || null
+          : await requireSession(req, url);
+        if (!ctx.session) throw D.err('login.fail', 401);
         if (r.staff) requireStaff(ctx.session);
         if (r.admin && !L.isAdmin(ctx.session)) throw D.err('e.self', 403);
       }
@@ -286,7 +328,8 @@ server.keepAliveTimeout = 65000;
 server.headersTimeout = 70000;
 
 async function start() {
-  let info;
+  let info = { dbFile: DEMO_ANALYTICS ? 'демо-набор аналитики (SQL Server не подключён)' : D.DATABASE, fresh: false };
+  if (!DEMO_ANALYTICS) {
   try {
     info = await D.init();
   } catch (e) {
@@ -307,9 +350,10 @@ async function start() {
     console.error('─'.repeat(64));
     process.exit(1);
   }
+  }
 
   // цены «тикают» раз в минуту через usp_UpdatePrices, как таймер в десктопном приложении
-  setInterval(async () => {
+  if (!DEMO_ANALYTICS) setInterval(async () => {
     try {
       const added = await D.updatePrices();
       if (added > 0) L.broadcast({ type: 'prices', added });
@@ -325,6 +369,10 @@ async function start() {
     console.log(`  REST API        : http://localhost:${PORT}/api`);
     console.log(`  Проверка связи  : http://localhost:${PORT}/api/ping`);
     console.log(`  База данных     : SQL Server, ${info.dbFile}${info.fresh ? ' (создана с демо-данными)' : ''}`);
+    if (DEMO_ANALYTICS) {
+      console.log('  Режим           : демо-витрина аналитики (BANKINVEST_DEMO_ANALYTICS=1),');
+      console.log('                    остальные разделы требуют SQL Server');
+    }
     console.log(line);
     console.log('  Доступы: admin/admin123 (админ), employee/emp123 (сотрудник),');
     console.log('           client/client123 (клиент), 100200300/client123 (предприятие по УНП)');

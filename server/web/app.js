@@ -167,6 +167,8 @@ async function boot() {
   if (store.lang != null) state.lang = store.lang;
   if (store.token) {
     try {
+      // демо-режим аналитики: /auth/me живёт в памяти сервера, после его
+      // перезапуска токен недействителен — молча возвращаемся к форме входа
       state.session = await api('/auth/me', { quiet: true });
       store.token = state.session.token;
       state.lang = state.session.lang ?? state.lang;
@@ -307,10 +309,11 @@ function renderRegister(payload = { company: true }) {
 // ═══════════════════════════════════════════════ оболочка приложения
 const MENU_STAFF = [
   ['Home', 'm.Home', '◉'], ['Clients', 'm.Clients', '👥'], ['Projects', 'm.Projects', '📈'], ['Portfolio', 'm.Portfolio', '💼'],
-  ['Transactions', 'm.Transactions', '⇄'], ['Reports', 'm.Reports', '📊'],
+  ['Transactions', 'm.Transactions', '⇄'], ['Analytics', 'm.Analytics', '📊'], ['Reports', 'm.Reports', '📋'],
 ];
 const MENU_CLIENT = [
-  ['Home', 'm.Home', '◉'], ['Portfolio', 'm.MyPortfolio', '💼'], ['Transactions', 'm.History', '⇄'], ['Profile', 'm.Profile', '👤'],
+  ['Home', 'm.Home', '◉'], ['Portfolio', 'm.MyPortfolio', '💼'], ['Analytics', 'm.MyAnalytics', '📊'],
+  ['Transactions', 'm.History', '⇄'], ['Profile', 'm.Profile', '👤'],
 ];
 
 function menuItems() {
@@ -329,6 +332,7 @@ function viewTitle(v) {
     case 'Transactions': return state.session.isStaff ? T('m.Transactions') : T('m.History');
     case 'Projects': return T('t.Projects');
     case 'Reports': return T('t.Reports');
+    case 'Analytics': return state.session && state.session.isStaff ? T('t.Analytics') : T('t.MyAnalytics');
     case 'Admin': return T('t.Admin');
     case 'Help': return T('m.Help');
     default: return v;
@@ -420,6 +424,7 @@ async function renderView() {
       case 'Portfolio': return await viewPortfolio();
       case 'Transactions': return await viewTransactions();
       case 'Projects': return await viewProjects();
+      case 'Analytics': return await viewAnalytics();
       case 'Reports': return await viewReports();
       case 'Admin': return await viewAdmin();
       case 'Profile': return await viewProfile();
@@ -428,6 +433,23 @@ async function renderView() {
       default: contentEl().innerHTML = `<div class="empty-state">${esc(T('nodata'))}</div>`;
     }
   } catch (e) {
+    // База недоступна, но сервер поднят в демо-режиме аналитики — открываем её,
+    // чтобы витрину показателей можно было посмотреть без SQL Server.
+    if (e && e.key && String(e.key).startsWith('db.') && v !== 'Analytics' && !state.demoFallback) {
+      state.demoFallback = true;
+      try {
+        const probe = await api(state.session.isStaff ? '/analytics/bank' : '/analytics/portfolio', { quiet: true });
+        if (probe && probe.demo) {
+          state.view = 'Analytics';
+          document.querySelectorAll('[data-view]').forEach(b => b.classList.toggle('active', b.dataset.view === 'Analytics'));
+          if ($('.title')) $('.title').textContent = viewTitle('Analytics');
+          if ($('.crumbs')) $('.crumbs').innerHTML = esc(T('bank')) + ' &nbsp;&gt;&nbsp; ' + esc(viewTitle('Analytics'));
+          toast(T('an.demoHint'), 'info', 6000);
+          return await renderView();
+        }
+      } catch { /* базы и аналитики нет — показываем исходную ошибку */ }
+      state.demoFallback = false;
+    }
     contentEl().innerHTML = `<div class="banner err">${esc(e.text || e.message)}</div>`;
   }
 }
@@ -1045,6 +1067,361 @@ async function viewProjects() {
   };
 }
 
+// ═══════════════════════════════════════════════ Аналитика
+/* Портфельная аналитика (клиент) и KPI банка (сотрудник) на одном экране.
+   Графики рисуются на canvas без библиотек — как график бумаги (drawChart). */
+
+const ANALYTICS_TAB = { staff: 'bank', client: 'portfolio' };
+
+function fmtPct(v, d = 2) { return (Number(v) > 0 ? '+' : '') + nf(v, d) + '%'; }
+
+/** Столбцы: месяцы по X, значение по Y, подписи и сетка. */
+function drawBars(canvasId, items, opts = {}) {
+  const canvas = $('#' + canvasId);
+  if (!canvas) return;
+  const { xKey = 'label', yKey = 'value', money: isMoney = true, extra = null, color = '#38bd96' } = opts;
+  const dpr = window.devicePixelRatio || 1;
+  const W = canvas.clientWidth || 760, H = canvas.clientHeight || 260;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  const g = canvas.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+  const padL = 64, padR = 14, padT = 14, padB = 40;
+  const plot = { x: padL, y: padT, w: Math.max(20, W - padL - padR), h: Math.max(20, H - padT - padB) };
+  if (!items.length) {
+    g.fillStyle = '#7a8794'; g.font = '14px "Segoe UI", sans-serif'; g.textAlign = 'center';
+    g.fillText(T('nodata'), W / 2, H / 2); return;
+  }
+  const vals = items.map(i => Number(i[yKey]) || 0);
+  const mx = Math.max(...vals, 1);
+  const n = items.length;
+  const slot = plot.w / n, bw = Math.max(6, Math.min(46, slot * 0.62));
+
+  g.strokeStyle = '#e8edf2'; g.fillStyle = '#7a8794'; g.font = '11px "Segoe UI", sans-serif'; g.textAlign = 'right';
+  for (let i = 0; i <= 4; i++) {
+    const y = plot.y + plot.h * i / 4;
+    g.beginPath(); g.moveTo(plot.x, y); g.lineTo(plot.x + plot.w, y); g.stroke();
+    const v = mx * (1 - i / 4);
+    g.fillText(isMoney ? nf(v, 0) : nf(v, 0), plot.x - 8, y + 4);
+  }
+  g.textAlign = 'center';
+  items.forEach((it, i) => {
+    const v = Number(it[yKey]) || 0;
+    const h = v / mx * plot.h;
+    const x = plot.x + slot * i + (slot - bw) / 2;
+    const y = plot.y + plot.h - h;
+    const grad = g.createLinearGradient(0, y, 0, plot.y + plot.h);
+    grad.addColorStop(0, color); grad.addColorStop(1, color + '55');
+    g.fillStyle = grad; g.fillRect(x, y, bw, Math.max(1, h));
+    if (n <= 14) {
+      const lbl = String(it[xKey]);
+      g.fillStyle = '#7a8794';
+      g.fillText(lbl.length >= 7 ? lbl.slice(5) + '.' + lbl.slice(2, 4) : lbl, x + bw / 2, plot.y + plot.h + 16);
+      if (n <= 8 && h > 18) {
+        g.fillStyle = '#1f2a37'; g.font = '10px "Segoe UI", sans-serif';
+        g.fillText(nf(v, 0), x + bw / 2, y - 5);
+        g.font = '11px "Segoe UI", sans-serif';
+      }
+    }
+  });
+  if (extra && extra.length) {
+    // прогноз — пунктиром другим цветом
+    g.setLineDash([5, 4]); g.strokeStyle = '#9370db'; g.lineWidth = 2;
+    const startX = plot.x + slot * n;
+    g.beginPath();
+    extra.forEach((v, i) => {
+      const x = startX + slot * (i + 0.5), y = plot.y + plot.h - (Number(v) || 0) / mx * plot.h;
+      if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
+    });
+    g.stroke(); g.setLineDash([]);
+    g.fillStyle = '#7a8794';
+    extra.forEach((v, i) => {
+      const x = startX + slot * (i + 0.5);
+      g.fillText('+' + (i + 1) + 'м', x, plot.y + plot.h + 16);
+      g.fillStyle = '#9370db'; g.beginPath(); g.arc(x, plot.y + plot.h - (Number(v) || 0) / mx * plot.h, 3, 0, 6.283); g.fill();
+      g.fillStyle = '#7a8794';
+    });
+  }
+}
+
+/** Линия с заливкой: динамика стоимости портфеля. */
+function drawLine(canvasId, points, xKey = 'label', yKey = 'value') {
+  const canvas = $('#' + canvasId);
+  if (!canvas) return;
+  const dpr = window.devicePixelRatio || 1;
+  const W = canvas.clientWidth || 760, H = canvas.clientHeight || 230;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  const g = canvas.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+  const padL = 68, padR = 14, padT = 14, padB = 30;
+  const plot = { x: padL, y: padT, w: Math.max(20, W - padL - padR), h: Math.max(20, H - padT - padB) };
+  const vals = points.map(p => Number(p[yKey]) || 0);
+  if (!vals.length) {
+    g.fillStyle = '#7a8794'; g.font = '14px "Segoe UI", sans-serif'; g.textAlign = 'center';
+    g.fillText(T('nodata'), W / 2, H / 2); return;
+  }
+  const mn = Math.min(...vals), mx = Math.max(...vals);
+  const pad = (mx - mn) * 0.15 || 1;
+  const lo = mn - pad, hi = mx + pad;
+  const X = i => points.length === 1 ? plot.x + plot.w / 2 : plot.x + i / (points.length - 1) * plot.w;
+  const Y = v => plot.y + plot.h - (v - lo) / (hi - lo) * plot.h;
+  const sign = vals[vals.length - 1] >= vals[0];
+  const color = sign ? '#22a05a' : '#cd3c37';
+
+  g.strokeStyle = '#e8edf2'; g.fillStyle = '#7a8794'; g.font = '11px "Segoe UI", sans-serif'; g.textAlign = 'right';
+  for (let i = 0; i <= 4; i++) {
+    const y = plot.y + plot.h * i / 4;
+    g.beginPath(); g.moveTo(plot.x, y); g.lineTo(plot.x + plot.w, y); g.stroke();
+    g.fillText(nf(hi - (hi - lo) * i / 4, 0), plot.x - 8, y + 4);
+  }
+  const grad = g.createLinearGradient(0, plot.y, 0, plot.y + plot.h);
+  grad.addColorStop(0, sign ? 'rgba(34,160,90,.28)' : 'rgba(205,60,55,.28)');
+  grad.addColorStop(1, sign ? 'rgba(34,160,90,.02)' : 'rgba(205,60,55,.02)');
+  g.beginPath(); g.moveTo(X(0), Y(vals[0]));
+  vals.forEach((v, i) => g.lineTo(X(i), Y(v)));
+  g.lineTo(X(vals.length - 1), plot.y + plot.h); g.lineTo(X(0), plot.y + plot.h); g.closePath();
+  g.fillStyle = grad; g.fill();
+  g.beginPath(); g.moveTo(X(0), Y(vals[0]));
+  vals.forEach((v, i) => g.lineTo(X(i), Y(v)));
+  g.strokeStyle = color; g.lineWidth = 2; g.lineJoin = 'round'; g.stroke();
+
+  g.textAlign = 'center'; g.fillStyle = '#7a8794';
+  const ticks = Math.min(5, points.length);
+  for (let k = 0; k < ticks; k++) {
+    const i = Math.round(k * (points.length - 1) / Math.max(1, ticks - 1));
+    const d = String(points[i][xKey] || '');
+    g.fillText(d.length >= 7 ? d.slice(8, 10) + '.' + d.slice(5, 7) : d, X(i), plot.y + plot.h + 17);
+  }
+}
+
+/** Кольцевая диаграмма структуры (сегменты / эмитенты). */
+function drawDonut(canvasId, items, centerTitle, centerValue) {
+  const canvas = $('#' + canvasId);
+  if (!canvas) return;
+  const dpr = window.devicePixelRatio || 1;
+  const W = canvas.clientWidth || 300, H = canvas.clientHeight || 220;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  const g = canvas.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+  const total = items.reduce((a, b) => a + Number(b.value || 0), 0);
+  if (!total) {
+    g.fillStyle = '#7a8794'; g.font = '13px "Segoe UI", sans-serif'; g.textAlign = 'center';
+    g.fillText(T('nodata'), W / 2, H / 2); return;
+  }
+  const palette = ['#38bd96', '#4682b4', '#ff8c00', '#9370db', '#cd3c37', '#22a05a', '#0f766e'];
+  const cx = Math.min(W * 0.5, H * 0.62), cy = H / 2, r = Math.min(W * 0.42, H * 0.42);
+  let start = -Math.PI / 2;
+  items.forEach((it, i) => {
+    const ang = Number(it.value || 0) / total * Math.PI * 2;
+    g.beginPath(); g.moveTo(cx, cy); g.arc(cx, cy, r, start, start + ang); g.closePath();
+    g.fillStyle = palette[i % palette.length]; g.fill();
+    g.strokeStyle = '#fff'; g.lineWidth = 2; g.stroke();
+    start += ang;
+  });
+  g.beginPath(); g.arc(cx, cy, r * 0.58, 0, Math.PI * 2); g.fillStyle = '#fff'; g.fill();
+  g.fillStyle = '#1f2a37'; g.textAlign = 'center';
+  g.font = '600 13px "Segoe UI", sans-serif'; g.fillText(centerTitle, cx, cy - 2);
+  g.font = '11px "Segoe UI", sans-serif'; g.fillStyle = '#7a8794'; g.fillText(centerValue, cx, cy + 15);
+}
+
+function legendHtml(items, total) {
+  const palette = ['#38bd96', '#4682b4', '#ff8c00', '#9370db', '#cd3c37', '#22a05a', '#0f766e'];
+  return `<div class="legend">${items.map((it, i) => `<div class="legend-row">
+      <span class="sw" style="background:${palette[i % palette.length]}"></span>
+      <span class="lb">${esc(it.label)}</span>
+      <span class="vl mono">${nf(it.value)}</span>
+      <span class="pc mono muted">${nf(it.share ?? (total ? it.value / total * 100 : 0), 1)}%</span>
+    </div>`).join('')}</div>`;
+}
+
+function statTile(label, value, sub, cls = '') {
+  return `<div class="stat ${cls}"><div class="sv">${value}</div><div class="sl">${esc(label)}</div>${sub ? `<div class="ss">${sub}</div>` : ''}</div>`;
+}
+
+async function viewAnalytics() {
+  const staff = state.session.isStaff;
+  let data;
+  if (staff) {
+    data = await api('/analytics/bank');
+  } else {
+    data = await api('/analytics/portfolio');
+  }
+  setActions(`<button class="btn" id="an-exp">⤓ ${esc(T('b.Export'))}</button>
+    <button class="btn ghost small" id="an-reload" title="F5">⟳</button>`);
+
+  const demoBadge = data.demo ? `<span class="pill warn" title="${esc(T('an.demoHint'))}">${esc(T('an.demo'))}</span>` : '';
+  if (data.demo) setTimeout(() => toast(T('an.demoHint'), 'info', 7000), 60);
+  const pf = {
+    risk: data.risk, total: data.total,
+  };
+  const k = data.totals || {};
+  const p = data.concentration || {};
+  const st = data.stress || {};
+
+  const hero = staff
+    ? `<div class="an-hero">
+        <div><div class="an-kicker">${esc(T('an.bankKicker'))}</div>
+          <h2>${esc(T('an.bankTitle'))}</h2>
+          <p class="muted">${esc(T('an.bankSub'))}</p></div>
+        <div class="spacer"></div>${demoBadge}
+      </div>`
+    : `<div class="an-hero">
+        <div><div class="an-kicker">${esc(T('an.pfKicker'))}</div>
+          <h2>${esc(T('an.pfTitle'))} — ${esc(data.clientName || '')}</h2>
+          <p class="muted">${esc(T('an.pfSub'))}</p></div>
+        <div class="spacer"></div>${demoBadge}
+      </div>`;
+
+  const tiles = staff
+    ? `<div class="stats">
+        ${statTile(T('an.income'), money(k.income), T('an.incomeSub'))}
+        ${statTile(T('an.turnover'), money(k.turnover), T('an.turnoverSub'))}
+        ${statTile(T('an.ops'), nf(k.ops, 0), T('an.opsSub').replace('{0}', nf(k.avgTicket)))}
+        ${statTile(T('an.avgComm'), money(k.avgCommission), T('an.avgCommSub').replace('{0}', nf(k.commissionRate)))}
+        ${statTile(T('an.conv'), nf(data.funnel.conversion, 1) + '%', T('an.convSub').replace('{0}', nf(data.funnel.sold, 0)).replace('{1}', nf(data.funnel.total, 0)), Number(data.funnel.conversion) >= 60 ? 'pos' : '')}
+        ${statTile(T('an.forecast'), money(data.forecast.total3), T('an.forecastSub'), 'accent')}
+      </div>`
+    : `<div class="stats">
+        ${statTile(T('an.total'), money(data.total), T('an.totalSub'))}
+        ${statTile(T('an.annRet'), fmtPct(data.risk.annualReturn), T('an.annRetSub'))}
+        ${statTile(T('an.vol'), nf(data.risk.volatility) + '%', T('an.volSub'))}
+        ${statTile(T('an.sharpe'), nf(data.risk.sharpe, 2), T('an.sharpeSub').replace('{0}', nf(data.risk.riskFree, 0)), Number(data.risk.sharpe) >= 1 ? 'pos' : '')}
+        ${statTile(T('an.positions'), nf(p.effective, 1), T('an.positionsSub').replace('{0}', nf(p.positions, 0)))}
+        ${statTile(T('an.stress'), money(st.loss), T('an.stressSub').replace('{0}', nf(st.shock, 0)), Number(st.loss) < 0 ? 'neg' : '')}
+      </div>`;
+
+  const bankCharts = `
+    <div class="an-grid">
+      <div class="panel">
+        <div class="panel-head"><h3>${esc(T('an.incomeDyn'))}</h3>
+          <span class="hint">${esc(T('an.incomeDynHint'))}</span></div>
+        <div class="chart-box sm"><canvas id="an-bars"></canvas></div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>${esc(T('an.funnel'))}</h3>
+          <span class="hint">${esc(T('an.funnelHint'))}</span></div>
+        <div class="funnel">
+          ${[['an.fActive', data.funnel.active, 'var(--blue)'],
+             ['an.fSold', data.funnel.sold, 'var(--green)'],
+             ['an.fCancelled', data.funnel.cancelled, 'var(--muted)']].map(([key, v, col]) => {
+               // «отозвано» может быть нулём (в базе нет такого статуса) — не рисуем полоску
+               const w = !data.funnel.total || !Number(v) ? 0 : Math.max(6, Number(v) / data.funnel.total * 100);
+               return `<div class="funnel-row"><span class="fl">${esc(T(key))}</span>
+                 <span class="fb"><i style="width:${w}%;background:${col}"></i></span>
+                 <span class="fv mono">${nf(v, 0)}</span></div>`;
+             }).join('')}
+          <div class="funnel-foot">${esc(T('an.conv'))}: <b>${nf(data.funnel.conversion, 1)}%</b>
+            &nbsp;·&nbsp; ${esc(T('an.fActiveValue'))}: <b>${money(data.funnel.activeValue)}</b></div>
+        </div>
+      </div>
+    </div>`;
+
+  const portfolioCharts = `
+    <div class="an-grid">
+      <div class="panel">
+        <div class="panel-head"><h3>${esc(T('an.dyn'))}</h3><span class="hint">${esc(T('an.dynHint'))}</span></div>
+        <div class="chart-box sm"><canvas id="an-line"></canvas></div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>${esc(T('an.structure'))}</h3></div>
+        <div class="donut-wrap">
+          <canvas id="an-donut"></canvas>
+          ${legendHtml(data.segments, data.total)}
+        </div>
+      </div>
+    </div>`;
+
+  contentEl().innerHTML = `${hero}${tiles}${staff ? bankCharts : portfolioCharts}
+    <div class="an-grid">
+      ${staff ? '' : `<div class="panel">
+        <div class="panel-head"><h3>${esc(T('an.riskTitle'))}</h3><span class="hint">${esc(T('an.riskHint'))}</span></div>
+        <div class="table-wrap"><table class="grid">
+          <thead><tr><th>${esc(Col('Symbol'))}</th><th>${esc(Col('Name'))}</th><th class="num">${esc(T('an.weight'))}</th>
+            <th class="num">${esc(T('an.ret'))}</th><th class="num">${esc(T('an.volShort'))}</th>
+            <th class="num">${esc(T('an.sharpe'))}</th><th class="num">${esc(T('an.dd'))}</th></tr></thead>
+          <tbody>${data.assets.map(a => `<tr>
+            <td><b>${esc(a.symbol)}</b></td><td>${esc(a.name)}</td>
+            <td class="num">${nf(a.weight, 1)}%</td>
+            <td class="num ${signCls(a.annualReturn)}">${fmtPct(a.annualReturn)}</td>
+            <td class="num">${nf(a.volatility)}%</td>
+            <td class="num">${nf(a.sharpe, 2)}</td>
+            <td class="num ${signCls(a.maxDrawdown)}">${fmtPct(a.maxDrawdown, 1)}</td></tr>`).join('')}
+          </tbody></table></div>
+        <div class="panel-foot">${esc(T('an.riskFoot').replace('{0}', nf(data.risk.volatility)).replace('{1}', nf(data.risk.depositRate, 0)))}</div>
+      </div>`}
+      <div class="panel">
+        <div class="panel-head"><h3>${staff ? esc(T('an.clientsAbc')) : esc(T('an.devTitle'))}</h3>
+          <span class="hint">${staff ? esc(T('an.clientsAbcHint')) : esc(T('an.devHint'))}</span></div>
+        <div class="table-wrap"><table class="grid">
+          ${staff
+            ? `<thead><tr><th>${esc(T('an.group'))}</th><th>${esc(Col('Client'))}</th>
+                 <th class="num">${esc(T('an.turnover'))}</th><th class="num">${esc(T('an.share'))}</th>
+                 <th class="num">${esc(T('an.income'))}</th></tr></thead>
+               <tbody>${data.clientsAbc.map(c => `<tr>
+                 <td><span class="abc ${c.group}">${c.group}</span></td>
+                 <td>${esc(c.label)}</td><td class="num">${nf(c.value)}</td>
+                 <td class="num">${nf(c.share, 1)}%</td><td class="num">${nf(c.income)}</td></tr>`).join('')}</tbody>`
+            : `<thead><tr><th>${esc(Col('Symbol'))}</th><th>${esc(T('an.current'))}</th>
+                 <th class="num">${esc(T('an.target'))}</th><th class="num">${esc(T('an.dev'))}</th></tr></thead>
+               <tbody>${data.deviations.map(d => `<tr>
+                 <td><b>${esc(d.symbol)}</b></td><td class="num">${nf(d.current, 1)}%</td>
+                 <td class="num">${nf(d.target, 1)}%</td>
+                 <td class="num ${signCls(d.deviation)}">${d.deviation > 0 ? '▲ ' : d.deviation < 0 ? '▼ ' : ''}${nf(Math.abs(d.deviation), 1)} п.п.</td></tr>`).join('')
+               || `<tr><td class="empty" colspan="4">${esc(T('nodata'))}</td></tr>`}</tbody>`}
+        </table></div>
+      </div>
+    </div>
+    <div class="an-grid">
+      <div class="panel">
+        <div class="panel-head"><h3>${esc(T('an.stressTitle'))}</h3><span class="hint">${esc(T('an.stressHint'))}</span></div>
+        <div class="stress">
+          <div class="stress-bar"><i style="width:${100 - Math.abs(st.lossPct || 0)}%"></i></div>
+          <div class="stress-rows">
+            <div><span class="muted">${esc(T('an.stressBefore'))}</span><b class="mono">${money(st.before)}</b></div>
+            <div><span class="muted">${esc(T('an.stressAfter'))}</span><b class="mono down">${money(st.after)}</b></div>
+            <div><span class="muted">${esc(T('an.stressLoss'))}</span><b class="mono down">${money(st.loss)} (${fmtPct(st.lossPct, 1)})</b></div>
+          </div>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>${staff ? esc(T('an.topSec')) : esc(T('an.interpret'))}</h3>
+          <span class="hint">${staff ? esc(T('an.topSecHint')) : esc(T('an.interpHint'))}</span></div>
+        ${staff
+          ? `<div class="table-wrap"><table class="grid">
+               <thead><tr><th>${esc(T('an.group'))}</th><th>${esc(Col('Symbol'))}</th><th>${esc(Col('Name'))}</th>
+                 <th class="num">${esc(T('an.turnover'))}</th><th class="num">${esc(T('an.share'))}</th></tr></thead>
+               <tbody>${data.topSecurities.map(s2 => `<tr>
+                 <td><span class="abc ${s2.group}">${s2.group}</span></td>
+                 <td><b>${esc(s2.label)}</b></td><td>${esc(s2.name)}</td>
+                 <td class="num">${nf(s2.value)}</td><td class="num">${nf(s2.share, 1)}%</td></tr>`).join('')}</tbody>
+             </table></div>`
+          : `<ul class="notes">${[T('an.te1'), T('an.te2'), T('an.te3')].map(x => `<li>${esc(x)}</li>`).join('')}</ul>`}
+      </div>
+    </div>`;
+
+  if (staff) {
+    drawBars('an-bars', data.monthly.map(m => ({ label: m.month, value: m.income })), { extra: data.forecast.next });
+  } else {
+    drawLine('an-line', data.history, 'day', 'value');
+    drawDonut('an-donut', data.segments, T('an.totalShort'), nf(data.total, 0));
+  }
+
+  $('#an-exp').onclick = () => {
+    if (staff) {
+      exportCsv('analytics-bank',
+        [T('r.month'), T('an.income'), T('an.ops'), T('an.turnover')],
+        data.monthly.map(m => [m.month, m.income, m.ops, m.turnover]));
+    } else {
+      exportCsv('analytics-portfolio',
+        [Col('Symbol'), Col('Name'), T('an.weight'), T('an.ret'), T('an.volShort'), T('an.sharpe'), T('an.dd')],
+        data.assets.map(a => [a.symbol, a.name, a.weight, a.annualReturn, a.volatility, a.sharpe, a.maxDrawdown]));
+    }
+  };
+  if ($('#an-reload')) $('#an-reload').onclick = () => renderView();
+}
+
 // ═══════════════════════════════════════════════ Отчёты
 async function viewReports() {
   const rows = await api('/report');
@@ -1126,9 +1503,10 @@ async function viewProfile() {
 function helpTopics() {
   const t = state.session.isStaff
     ? [['m.Home', 'h.Home'], ['h.stockTitle', 'h.Stock'], ['m.Clients', 'h.Clients'], ['m.Projects', 'h.Projects'],
-       ['m.Portfolio', 'h.Portfolio'], ['m.Transactions', 'h.Transactions'], ['m.Reports', 'h.Reports']]
+       ['m.Portfolio', 'h.Portfolio'], ['m.Analytics', 'h.Analytics'], ['m.Transactions', 'h.Transactions'],
+       ['m.Reports', 'h.Reports']]
     : [['m.Home', 'h.Home'], ['h.stockTitle', 'h.Stock'], ['m.MyPortfolio', 'h.MyPortfolio'],
-       ['m.History', 'h.History'], ['m.Profile', 'h.Profile']];
+       ['m.MyAnalytics', 'h.Analytics'], ['m.History', 'h.History'], ['m.Profile', 'h.Profile']];
   if (state.session.isAdmin) t.push(['m.Admin', 'h.Admin']);
   t.push(['h.generalTitle', 'h.General']);
   return t;
@@ -1186,7 +1564,7 @@ function connectEvents() {
     }
     if (msg.type === 'changed') {
       // другой пользователь (веб или десктоп) что-то изменил — обновляем текущий экран
-      if (['Home', 'Portfolio', 'Transactions', 'Stock', 'Clients', 'Reports', 'Admin'].includes(state.view)) {
+      if (['Home', 'Portfolio', 'Transactions', 'Stock', 'Clients', 'Analytics', 'Reports', 'Admin'].includes(state.view)) {
         renderView();
         toast((state.lang === 1 ? 'Updated by ' : state.lang === 2 ? 'Абноўлена ' : 'Обновлено: ') + (msg.user || '—'), 'info', 2600);
       }

@@ -9,6 +9,7 @@
 
 const crypto = require('node:crypto');
 const D = require('./db');
+const A = require('./analytics');                 // чистые расчёты аналитики
 const { all, get, scalar, run, exec, tx, hash, err } = D;
 
 const COMMISSION_RATE = 0.005;                 // 0,5 % с каждой стороны сделки
@@ -485,6 +486,295 @@ async function report() {
   return [...rows, ...top.map(t => ({ metric: 'r.top:' + t.Symbol, value: t.value }))];
 }
 
+// ---------------------------------------------------------------- аналитика
+// Расчётные функции — в analytics.js (покрыты модульными тестами), здесь
+// только выборка из SQL Server и сборка ответа для API.
+const SERIES_DAYS = Number(process.env.BANKINVEST_SERIES_DAYS || 365);
+const r2 = A.round2;                              // округление до копеек
+
+/** История цен по бумагам клиента: { SYMBOL: [цены по возрастанию даты] }. */
+async function priceSeries(clientId) {
+  const rows = await allN(`SELECT sec.Symbol, p.[At], p.Price
+        FROM PriceHistory p
+        JOIN Securities sec ON sec.Id = p.SecurityId
+        JOIN Holdings h ON h.SecurityId = sec.Id
+        JOIN DepoAccounts d ON d.Id = h.DepoAccountId
+        WHERE d.ClientId = ? AND h.Quantity > 0
+          AND (? = 0 OR p.[At] >= DATEADD(DAY, ?, GETDATE()))
+        ORDER BY sec.Symbol, p.[At]`, clientId, SERIES_DAYS, -SERIES_DAYS);
+  // срез «одна точка в день»: берём последнюю цену за сутки, иначе на графике
+  // риска 8 000 почасовых точек на бумагу (и шум вместо дневных доходностей)
+  const byDay = new Map();
+  for (const r of rows) {
+    const key = r.Symbol + '|' + String(r.At).slice(0, 10);
+    byDay.set(key, { symbol: r.Symbol, day: String(r.At).slice(0, 10), price: Number(r.Price) });
+  }
+  const out = {};
+  const days = {};
+  for (const v of [...byDay.values()].sort((a, b) => (a.day < b.day ? -1 : 1))) {
+    (out[v.symbol] = out[v.symbol] || []).push(v.price);
+    days[v.symbol] = days[v.symbol] || [];
+    days[v.symbol].push(v.day);
+  }
+  return { series: out, days };
+}
+
+/** Портфельная аналитика клиента: доходность, риск, структура, сценарий. */
+async function portfolioAnalytics(s, clientId) {
+  const c = isStaff(s) ? (clientId ?? null) : s.ClientId;
+  if (c == null) throw err('e.noaccount');
+  const pf = await portfolio(s, c);
+  const name = await scalar('SELECT Name FROM Clients WHERE Id=?', c);
+
+  const kinds = await allN(`SELECT sec.Symbol, sec.Kind FROM Securities sec WHERE sec.Symbol IN
+        (SELECT sec2.Symbol FROM Holdings h JOIN DepoAccounts d ON d.Id=h.DepoAccountId
+         JOIN Securities sec2 ON sec2.Id=h.SecurityId WHERE d.ClientId=?)`, c);
+  const kindOf = new Map(kinds.map(k => [k.Symbol, k.Kind]));
+  const rows = pf.rows.map(r => ({
+    symbol: r.Symbol, name: r.Name, segment: r.Segment, kind: kindOf.get(r.Symbol) || '',
+    qty: Number(r.Qty) || 0, price: Number(r.Price) || 0,
+    value: Number(r.CurrentValue) || 0, weight: Number(r.CurrentPct) || 0,
+    targetPct: r.TargetPct == null ? null : Number(r.TargetPct),
+    deviation: Number(r.CurrentPct || 0) - Number(r.TargetPct ?? 0),
+    forSale: Number(r.ForSale) || 0,
+  }));
+
+  // сегменты и эмитенты — второй уровень структуры
+  const segRows = await allN(`SELECT sec.Segment AS label, ROUND(SUM(h.Quantity*sec.Price),2) AS value
+        FROM Holdings h JOIN DepoAccounts d ON d.Id=h.DepoAccountId JOIN Securities sec ON sec.Id=h.SecurityId
+        WHERE d.ClientId=? GROUP BY sec.Segment ORDER BY value DESC`, c);
+  const issRows = await allN(`SELECT i.Name AS label, ROUND(SUM(h.Quantity*sec.Price),2) AS value
+        FROM Holdings h JOIN DepoAccounts d ON d.Id=h.DepoAccountId
+        JOIN Securities sec ON sec.Id=h.SecurityId JOIN Issuers i ON i.Id=sec.IssuerId
+        WHERE d.ClientId=? GROUP BY i.Name ORDER BY value DESC`, c);
+
+  const { series, days: daySets } = await priceSeries(c);
+  const assets = A.assetsRisk(rows, series);
+  const risk = A.portfolioRisk(assets, pf.total);
+
+  // динамика стоимости портфеля: количество (сейчас) × цена на каждую дату
+  const sc = new Map();
+  for (const [sym, prices] of Object.entries(series)) {
+    const row = rows.find(r => r.symbol === sym);
+    if (!row) continue;
+    const days = daySets[sym] || [];
+    for (let i = 0; i < prices.length; i++) {
+      const v = (sc.get(days[i]) || 0) + prices[i] * row.qty;
+      sc.set(days[i], v);
+    }
+  }
+  const history = [...sc.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))
+    .map(([d, v]) => ({ day: d, value: r2(v) }));
+
+  // сегмент в базе — латиницей (Gov Bonds, Corp Bonds); для подписей на экране
+  // переводим на русский: словарь показывает их в легенде и стресс-тесте
+  const SEG_RU = { 'Gov Bonds': 'Гос. облигации', 'Corp Bonds': 'Корпоративные облигации',
+    'Equity': 'Акции', 'Акции': 'Акции', 'Корп. облигации': 'Корпоративные облигации' };
+  const segName = x => SEG_RU[x] || x;
+  const weights = rows.map(r => r.weight);
+  return {
+    clientId: c, clientName: name || '',
+    total: pf.total,
+    rows,
+    risk: { ...risk, riskFree: A.RISK_FREE_RATE * 100, depositRate: A.DEPOSIT_RATE * 100 },
+    assets,
+    segments: segRows.map(x => ({ label: segName(x.label), value: Number(x.value), share: pf.total ? r2(Number(x.value) / pf.total * 100) : 0 })),
+    issuers: issRows.map(x => ({ label: x.label, value: Number(x.value), share: pf.total ? r2(Number(x.value) / pf.total * 100) : 0 })),
+    concentration: { hhi: r2(A.herfindahl(weights)), effective: A.effectivePositions(weights), positions: rows.length },
+    deviations: rows.filter(r => r.targetPct != null)
+      .map(r => ({ symbol: r.symbol, name: r.name, current: r2(r.weight), target: r2(r.targetPct), deviation: r2(r.deviation) }))
+      .sort((a, b) => Math.abs(b.deviation) - Math.abs(a.deviation)),
+    history,
+    stress: A.stressTest(rows.map(r => ({ label: r.symbol, value: r.value, segment: r.segment, kind: r.kind })), -10),
+  };
+}
+
+/** KPI банка для руководителя: доход, воронка, ABC клиентов, топ бумаг, прогноз. */
+async function bankAnalytics() {
+  const [rev] = await allN(`SELECT
+        ISNULL(SUM(CASE WHEN Status=N'Исполнена' THEN Commission END),0) AS Income,
+        ISNULL(SUM(CASE WHEN Status=N'Исполнена' THEN Quantity*Price END),0) AS Turnover,
+        COUNT(CASE WHEN Status=N'Исполнена' THEN 1 END) AS Ops,
+        COUNT(DISTINCT CASE WHEN Status=N'Исполнена' THEN DepoAccountId END) AS Active
+      FROM Transactions`);
+
+  const monthly = await allN(`SELECT FORMAT([Date],'yyyy-MM') AS Month,
+        ROUND(SUM(CASE WHEN Status=N'Исполнена' THEN Commission ELSE 0 END),2) AS Income,
+        COUNT(CASE WHEN Status=N'Исполнена' THEN 1 END) AS Ops,
+        ROUND(SUM(CASE WHEN Status=N'Исполнена' THEN Quantity*Price ELSE 0 END),2) AS Turnover
+      FROM Transactions WHERE [Date] >= DATEADD(MONTH, -11, GETDATE())
+      GROUP BY FORMAT([Date],'yyyy-MM') ORDER BY Month`);
+
+  // воронка предложений: активные, исполненные (остаток 0), отозванные
+  const [funnel] = await allN(`SELECT
+        COUNT(CASE WHEN Status=N'Активно' THEN 1 END) AS Active,
+        COUNT(CASE WHEN Status=N'Продано' THEN 1 END) AS Sold,
+        COUNT(CASE WHEN Status NOT IN (N'Активно',N'Продано') THEN 1 END) AS Cancelled,
+        COUNT(*) AS Total,
+        ROUND(SUM(CASE WHEN Status=N'Активно' THEN Quantity*Price ELSE 0 END),2) AS ActiveValue
+      FROM Listings`);
+
+  const clients = await allN(`SELECT c.Name AS label,
+        ROUND(SUM(t.Quantity*t.Price),2) AS value,
+        ROUND(SUM(t.Commission),2) AS income
+      FROM Transactions t JOIN DepoAccounts d ON d.Id=t.DepoAccountId JOIN Clients c ON c.Id=d.ClientId
+      WHERE t.Status=N'Исполнена' GROUP BY c.Name ORDER BY value DESC`);
+  const clientsAbc = A.abc(clients, 'value', 'label')
+    .map(x => ({ ...x, income: r2((clients.find(c2 => c2.label === x.label) || {}).income || 0) }));
+
+  const secs = await allN(`SELECT sec.Symbol AS label, sec.Name,
+        COUNT(*) AS ops, ROUND(SUM(t.Quantity*t.Price),2) AS value,
+        ROUND(SUM(t.Commission),2) AS income
+      FROM Transactions t JOIN Securities sec ON sec.Id=t.SecurityId
+      WHERE t.Status=N'Исполнена' GROUP BY sec.Symbol, sec.Name ORDER BY value DESC`);
+  const topSecurities = A.abc(secs, 'value', 'label').map(x => ({
+    ...x, name: (secs.find(s2 => s2.label === x.label) || {}).Name || '',
+    ops: Number((secs.find(s2 => s2.label === x.label) || {}).ops || 0),
+  }));
+
+  const fc = A.forecast(monthly.map(m => Number(m.Income)), 3);
+  const last = monthly.length ? Number(monthly[monthly.length - 1].Income) : 0;
+  const prev = monthly.length > 1 ? Number(monthly[monthly.length - 2].Income) : 0;
+
+  return {
+    totals: {
+      income: r2(rev.Income), turnover: r2(rev.Turnover), ops: Number(rev.Ops) || 0,
+      activeClients: Number(rev.Active) || 0,
+      avgTicket: rev.Ops ? r2(rev.Turnover / rev.Ops) : 0,
+      avgCommission: rev.Ops ? r2(rev.Income / rev.Ops) : 0,
+      commissionRate: rev.Turnover ? r2(rev.Income / rev.Turnover * 100) : 0,
+    },
+    monthly: monthly.map(m => ({
+      month: m.Month, income: r2(m.Income), ops: Number(m.Ops) || 0, turnover: r2(m.Turnover),
+    })),
+    momentum: {
+      lastIncome: r2(last), prevIncome: r2(prev),
+      changePct: prev ? r2((last - prev) / prev * 100) : 0,
+    },
+    funnel: {
+      active: Number(funnel.Active) || 0, sold: Number(funnel.Sold) || 0,
+      cancelled: Number(funnel.Cancelled) || 0, total: Number(funnel.Total) || 0,
+      activeValue: r2(funnel.ActiveValue),
+      conversion: funnel.Total ? r2(Number(funnel.Sold) / Number(funnel.Total) * 100) : 0,
+    },
+    clientsAbc, topSecurities,
+    forecast: { next: fc.next, slope: fc.slope, total3: r2(fc.next.reduce((a, b) => a + b, 0)) },
+  };
+}
+
+/** Готовый демо-набор для витрины аналитики, когда нет SQL Server.
+ *  Числа согласованы с db/seed.sql: 12 клиентов, портфель 190456789 =
+ *  119 540,00 BYN (доли 40/30/20/10 %), комиссия 0,5 %. */
+function demoAnalytics() {
+  const rows = [
+    { symbol: 'BYN-GB1', name: 'Облигации Минфина', segment: 'Gov Bonds', qty: 600, price: 101.20, value: 60720, weight: 50.79, targetPct: 40 },
+    { symbol: 'BNH-B1', name: 'Облигации Белнефтехим', segment: 'Corp Bonds', qty: 300, price: 102.30, value: 30690, weight: 25.67, targetPct: 30 },
+    { symbol: 'PAG-S', name: 'Акции Полесье-Агро', segment: 'Акции', qty: 1200, price: 14.85, value: 17820, weight: 14.91, targetPct: 20 },
+    { symbol: 'ASB-B1', name: 'Облигации Беларусбанк', segment: 'Corp Bonds', qty: 100, price: 103.10, value: 10310, weight: 8.62, targetPct: 10 },
+  ].map(r => ({ ...r, deviation: r2(r.weight - r.targetPct), forSale: 0 }));
+
+  // правдоподобная история: случайное блуждание с фиксированным зерном
+  let seed = 42;
+  const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+  const series = {}, days = {};
+  const today = new Date(2026, 10, 23);
+  for (const r of rows) {
+    const prices = [], ds = [];
+    let p = r.price * 0.93;
+    for (let i = 364; i >= 0; i--) {
+      const d = new Date(today.getTime() - i * 86400000);
+      const vol = r.segment === 'Акции' ? 0.011 : r.segment === 'Gov Bonds' ? 0.0018 : 0.004;
+      p = Math.max(1, p * (1 + (rnd() - 0.48) * vol * 2));
+      const iso = d.toISOString().slice(0, 10);
+      prices.push(r2(p)); ds.push(iso);
+    }
+    // последняя точка равна текущей цене — как в seed.sql
+    prices[prices.length - 1] = r.price;
+    series[r.symbol] = prices; days[r.symbol] = ds;
+  }
+  const assets = A.assetsRisk(rows, series);
+  const risk = A.portfolioRisk(assets, 119540);
+  const hist = new Map();
+  for (const [sym, prices] of Object.entries(series)) {
+    const row = rows.find(r => r.symbol === sym);
+    for (let i = 0; i < prices.length; i++) hist.set(days[sym][i], (hist.get(days[sym][i]) || 0) + prices[i] * row.qty);
+  }
+  const history = [...hist.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([day, value]) => ({ day, value: r2(value) }));
+
+  const monthly = [
+    { month: '2025-12', income: 4180.40, ops: 46, turnover: 836080 }, { month: '2026-01', income: 5320.10, ops: 51, turnover: 1064020 },
+    { month: '2026-02', income: 4890.75, ops: 44, turnover: 978150 }, { month: '2026-03', income: 6110.20, ops: 58, turnover: 1222040 },
+    { month: '2026-04', income: 5740.90, ops: 53, turnover: 1148180 }, { month: '2026-05', income: 6930.35, ops: 62, turnover: 1386070 },
+    { month: '2026-06', income: 7215.60, ops: 66, turnover: 1443120 }, { month: '2026-07', income: 6480.15, ops: 57, turnover: 1296030 },
+    { month: '2026-08', income: 7890.45, ops: 71, turnover: 1578090 }, { month: '2026-09', income: 8120.30, ops: 74, turnover: 1624060 },
+    { month: '2026-10', income: 9010.80, ops: 79, turnover: 1802160 }, { month: '2026-11', income: 7460.25, ops: 63, turnover: 1492050 },
+  ].map(m => ({ month: m.month, income: m.income, ops: m.ops, turnover: m.turnover }));
+
+  const clientsAbc = A.abc([
+    { label: 'ООО «БелТехСервис»', value: 268400, income: 1342.00 },
+    { label: 'ОАО «МинскСтройИнвест»', value: 214800, income: 1074.00 },
+    { label: 'ЗАО «Полесье-Агро»', value: 176900, income: 884.50 },
+    { label: 'ОАО «Гомельагрокомплект»', value: 131200, income: 656.00 },
+    { label: 'ЧП «Козлов А. В.»', value: 98400, income: 492.00 },
+    { label: 'ОАО «Брестоблгаз»', value: 72300, income: 361.50 },
+    { label: 'ООО «Неман-Трейд»', value: 41500, income: 207.50 },
+    { label: 'ИП Сидорова Е. П.', value: 28600, income: 143.00 },
+  ], 'value', 'label').map(x => ({ ...x, income: x.value * 0.005 }));
+
+  const secList = [
+    { label: 'BYN-GB1', value: 412800, name: 'Облигации Минфина', ops: 58 },
+    { label: 'PAG-S', value: 298400, name: 'Акции Полесье-Агро', ops: 71 },
+    { label: 'BNH-B1', value: 186900, name: 'Облигации Белнефтехим', ops: 44 },
+    { label: 'ASB-B1', value: 124600, name: 'Облигации Беларусбанк', ops: 31 },
+    { label: 'BEF-S', value: 73200, name: 'Акции БелФермер', ops: 22 },
+  ];
+  const topSecurities = A.abc(secList, 'value', 'label').map(x => {
+    const src = secList.find(s2 => s2.label === x.label) || {};
+    return { ...x, name: src.name || '', ops: src.ops || 0 };
+  });
+
+  const fc = A.forecast(monthly.map(m => m.income), 3);
+  const income = monthly.reduce((s, m) => s + m.income, 0);
+  const turnover = monthly.reduce((s, m) => s + m.turnover, 0);
+  const ops = monthly.reduce((s, m) => s + m.ops, 0);
+  const last = monthly[monthly.length - 1].income, prev = monthly[monthly.length - 2].income;
+
+  return {
+    demo: true,
+    clientId: 1, clientName: 'ООО «БелТехСервис»',
+    total: 119540,
+    rows,
+    risk: { ...risk, riskFree: A.RISK_FREE_RATE * 100, depositRate: A.DEPOSIT_RATE * 100 },
+    assets,
+    segments: [
+      { label: 'Гос. облигации', value: 60720, share: 50.79 },
+      { label: 'Корпоративные облигации', value: 41000, share: 34.29 },
+      { label: 'Акции', value: 17820, share: 14.91 },
+    ],
+    issuers: [
+      { label: 'Министерство финансов', value: 60720, share: 50.79 },
+      { label: 'ОАО «Белнефтехим»', value: 30690, share: 25.67 },
+      { label: 'ОАО «Полесье-Агро»', value: 17820, share: 14.91 },
+      { label: 'ОАО «Беларусбанк»', value: 10310, share: 8.62 },
+    ],
+    concentration: { hhi: r2(A.herfindahl(rows.map(r => r.weight))), effective: A.effectivePositions(rows.map(r => r.weight)), positions: rows.length },
+    deviations: rows.map(r => ({ symbol: r.symbol, name: r.name, current: r2(r.weight), target: r2(r.targetPct), deviation: r2(r.deviation) }))
+      .sort((a, b) => Math.abs(b.deviation) - Math.abs(a.deviation)),
+    history,
+    stress: A.stressTest(rows.map(r => ({ label: r.symbol, value: r.value, segment: r.segment })), -10),
+    totals: {
+      income: r2(income), turnover: r2(turnover), ops, activeClients: 8,
+      avgTicket: r2(turnover / ops), avgCommission: r2(income / ops),
+      commissionRate: r2(income / turnover * 100),
+    },
+    monthly,
+    momentum: { lastIncome: r2(last), prevIncome: r2(prev), changePct: r2((last - prev) / prev * 100) },
+    funnel: { active: 24, sold: 96, cancelled: 7, total: 127, activeValue: 412650, conversion: r2(96 / 127 * 100) },
+    clientsAbc, topSecurities,
+    forecast: { next: fc.next, slope: fc.slope, total3: r2(fc.next.reduce((a, b) => a + b, 0)) },
+  };
+}
+
 // ---------------------------------------------------------------- admin
 async function users() {
   return allN(`SELECT Id, CompanyId AS Company, Login, Role,
@@ -550,6 +840,7 @@ module.exports = {
   securities, stock, chart, offers, myOffers, sellable,
   buy, sell, withdraw, TRADE_ERRORS,
   transactions, projects, addProject, report,
+  portfolioAnalytics, bankAnalytics, demoAnalytics, priceSeries,
   users, addEmployee, deleteUser, auditLog,
   subscribe, broadcast, publish, stamp, normalize, projectMetrics, recalc,
 };
